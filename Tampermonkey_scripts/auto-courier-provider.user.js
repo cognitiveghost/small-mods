@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Auto Courier Provider
 // @namespace    http://tampermonkey.net/
-// @version      1.5
+// @version      1.6
 // @description  Detects the courier from the tracking number and saves the tracking info
 // @match        */wp-admin/post.php?post=*&action=edit*
 // @match        */wp-admin/admin.php?page=wc-orders&action=edit*
@@ -143,9 +143,23 @@
         });
     }
 
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', init);
-    } else {
+    // The Shipment Tracking box can render after the page loads; keep trying until the
+    // button is in, so a late box still gets Quick Save (the shipment creator's auto
+    // mode waits for it).
+    function start() {
         init();
+        if (document.getElementById('quick-save-tracking')) return;
+        const obs = new MutationObserver(() => {
+            init();
+            if (document.getElementById('quick-save-tracking')) obs.disconnect();
+        });
+        obs.observe(document.body, { childList: true, subtree: true });
+        setTimeout(() => obs.disconnect(), 60000);
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', start);
+    } else {
+        start();
     }
 })();

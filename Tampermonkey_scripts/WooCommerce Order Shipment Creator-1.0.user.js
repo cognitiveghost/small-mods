@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WooCommerce Order Shipment Creator
 // @namespace    http://tampermonkey.net/
-// @version      1.8
+// @version      1.9
 // @description  Opens orders from a list and auto-clicks Create Shipment on each order page; cleans ' / \ and fills the non-EU unit value first. Auto mode also saves the tracking and closes the tab.
 // @match        https://lidagreen.com/wp-admin/edit.php*
 // @match        https://lidagreen.com/wp-admin/post.php*
@@ -25,7 +25,8 @@
     const MODE_KEY = 'wc_shipment_mode';   // 'standard' | 'auto'
     const PENDING_KEY = 'wc_shipment_track_pending';   // {postId: {ts, baseline}} — survives the reload after Create
     const AUTO_TIMEOUT_MS = 120 * 1000;    // no tracking by then = shipment not created
-    const SAVE_CONFIRM_MS = 25 * 1000;     // Quick Save clicked, tracking not listed by then = failed
+    const SAVE_CONFIRM_MS = 25 * 1000;
+    const QUICK_WAIT_MS = 30 * 1000;       // tracking filled, waiting for the Quick Save button     // Quick Save clicked, tracking not listed by then = failed
 
     // ─── ORDERS LIST PAGE ────────────────────────────────────────────────────
     function isOrdersListPage() {
@@ -327,7 +328,7 @@
 
     function runAutoTracking(postId, entry) {
         const alerts = [];
-        let saveClickedAt = 0, finished = false;
+        let saveClickedAt = 0, numSeenAt = 0, quickSeenAt = 0, finished = false;
 
         // A blocking alert() in a background tab would freeze the run until someone looks
         // at it. Capture instead; one raised after Quick Save means it refused to save.
@@ -356,14 +357,21 @@
                 const provider = document.getElementById('tracking_provider');
                 const w = trackingWidget();
                 const save = w && w.querySelector('.button-save-form');
-                saveClickedAt = now;
+                if (!numSeenAt) numSeenAt = now;
                 if (quick) {
+                    // One extra tick after the button appears: the other script attaches its
+                    // click handler right after inserting it.
+                    if (!quickSeenAt) { quickSeenAt = now; return; }
+                    saveClickedAt = now;
                     quick.click();
                 } else if (provider && provider.value && save) {
+                    saveClickedAt = now;
                     save.click();
-                } else {
-                    stop(false, 'tracking ' + num + ' is filled in but the "Quick Save" button is ' +
-                                'missing (is the Auto Courier Provider script on?).');
+                } else if (now - numSeenAt > QUICK_WAIT_MS) {
+                    // The tracking often lands before the Auto Courier Provider script has
+                    // added its button. Only give up after a generous wait.
+                    stop(false, 'tracking ' + num + ' is filled in but the "Quick Save" button ' +
+                                'never appeared (is the Auto Courier Provider script on?).');
                 }
                 return;
             }
