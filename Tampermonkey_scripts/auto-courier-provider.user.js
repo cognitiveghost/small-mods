@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Auto Courier Provider
 // @namespace    http://tampermonkey.net/
-// @version      1.6
+// @version      1.7
 // @description  Detects the courier from the tracking number and saves the tracking info
 // @match        */wp-admin/post.php?post=*&action=edit*
 // @match        */wp-admin/admin.php?page=wc-orders&action=edit*
@@ -56,7 +56,29 @@
                opts.find((o) => flat(o.value) === flat(slug)) || null;
     }
 
-    if (typeof document === 'undefined') { module.exports = { detectProvider, optionFor, PROVIDERS }; return; }
+    // The provider dropdown arrives with AST's default courier already <option selected>
+    // (poste-italiane on lidagreen.com, checked live 2026-11-30). That is not an
+    // operator choice: v1.6 treated it as one, skipped detection and filed every number
+    // under the default. Only a value that differs from the server default wins.
+    function chooseProvider(current, serverDefault, detected) {
+        if (current && current !== serverDefault) return current;
+        return detected || '';
+    }
+
+    // Is this exact number already in the saved tracking list? Whole-token match.
+    function isListed(listText, tracking) {
+        const n = String(tracking || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+        return !!n && String(listText || '').toUpperCase().split(/[^A-Z0-9]+/).includes(n);
+    }
+
+    if (typeof document === 'undefined') {
+        module.exports = { detectProvider, optionFor, PROVIDERS, chooseProvider, isListed };
+        return;
+    }
+
+    // One save per page load. AST reloads the page after a save; until then a second
+    // Quick Save (double click, or another script) must not submit the same number again.
+    let saving = false;
 
     function setProvider(select, value) {
         // The field is a select2; jQuery .trigger('change') is what redraws the widget.
@@ -77,9 +99,18 @@
         if (!tracking) { alert('The tracking number field is empty.'); return; }
         if (!providerSelect) { alert('The "Provider" field was not found on this page.'); return; }
 
-        // A provider picked by hand always wins — never overwrite the operator.
-        if (!providerSelect.value) {
-            const slug = detectProvider(tracking);
+        const items = document.getElementById('tracking-items');
+        if (isListed(items ? items.textContent : '', tracking)) {
+            alert('Tracking ' + tracking + ' is already saved on this order. Not saving it twice.');
+            return;
+        }
+
+        // A provider picked by hand always wins — never overwrite the operator. The
+        // server-preselected default is not "picked by hand".
+        const def = [...providerSelect.options].find((o) => o.defaultSelected);
+        const slugWanted = chooseProvider(providerSelect.value, def ? def.value : '', detectProvider(tracking));
+        if (slugWanted !== providerSelect.value) {
+            const slug = slugWanted;
             if (!slug) {
                 alert('Unrecognised tracking number format: ' + tracking +
                       '\n\nSelect the provider manually.');
@@ -111,6 +142,12 @@
         }
 
         if (!saveButton) { alert('The "Save Tracking" button was not found.'); return; }
+        if (saving) return;
+        saving = true;
+        const quick = document.getElementById('quick-save-tracking');
+        if (quick) quick.disabled = true;
+        // If AST did not reload (error), allow another try after a while.
+        setTimeout(() => { saving = false; if (quick) quick.disabled = false; }, 20000);
         // Let the select2/change handlers settle before submitting.
         setTimeout(() => saveButton.click(), 100);
     }
@@ -131,6 +168,7 @@
         addBtn.parentNode.insertBefore(btn, addBtn.nextSibling);
 
         btn.addEventListener('click', () => {
+            if (saving) return;
             const form = document.getElementById('advanced-shipment-tracking-form');
             const hidden = !form || form.offsetParent === null ||
                            getComputedStyle(form).display === 'none';

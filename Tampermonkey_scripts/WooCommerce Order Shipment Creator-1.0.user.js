@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         WooCommerce Order Shipment Creator
 // @namespace    http://tampermonkey.net/
-// @version      1.9
-// @description  Opens orders from a list and auto-clicks Create Shipment on each order page; cleans ' / \ and fills the non-EU unit value first. Auto mode also saves the tracking and closes the tab.
+// @version      2.0
+// @description  Opens orders from a list and auto-clicks Create Shipment on each order page; cleans ' / \ and fills the non-EU unit value first. Auto mode clicks Quick Save once to save the tracking, then closes the tab.
 // @match        https://lidagreen.com/wp-admin/edit.php*
 // @match        https://lidagreen.com/wp-admin/post.php*
 // @match        https://lidagreen.com/wp-admin/admin.php*
@@ -23,10 +23,13 @@
     const QUEUE_KEY = 'wc_shipment_queue';
     const QUEUE_TTL_MS = 10 * 60 * 1000;   // a queue older than this is abandoned, not replayed
     const MODE_KEY = 'wc_shipment_mode';   // 'standard' | 'auto'
-    const PENDING_KEY = 'wc_shipment_track_pending';   // {postId: {ts, baseline}} — survives the reload after Create
+    // {postId: {ts, baseline, saveClickedAt}} — survives the reloads after Create and
+    // after AST's save. New key in v2.0: a still-installed v1.9 must never pick up a
+    // v2 entry (it would click Quick Save a second time — the duplicate bug).
+    const PENDING_KEY = 'wc_shipment_track_pending_v2';
     const AUTO_TIMEOUT_MS = 120 * 1000;    // no tracking by then = shipment not created
     const SAVE_CONFIRM_MS = 25 * 1000;
-    const QUICK_WAIT_MS = 30 * 1000;       // tracking filled, waiting for the Quick Save button     // Quick Save clicked, tracking not listed by then = failed
+    const DELETE_BTN = '[data-toggle="sksoftware-postone-for-woocommerce-shipment-delete"]';
 
     // ─── ORDERS LIST PAGE ────────────────────────────────────────────────────
     function isOrdersListPage() {
@@ -308,12 +311,18 @@
     }
 
     // ─── AUTO MODE: save tracking, close the tab ─────────────────────────────
-    // The tracking number reaches the Shipment Tracking box (Advanced Shipment
-    // Tracking) via PostOne's AST integration: either pre-filled into #tracking_number
-    // (then the Auto Courier Provider script's "Quick Save" picks the courier and
-    // saves), or saved server-side (then it is simply listed after the reload).
-    // Success = a NEW tracking number is listed in the box, outside the form.
-    // Anything else leaves the tab open, marked with a warning sign.
+    // What the live site really does (checked 2026-11-30, lidagreen.com):
+    //  1. Create -> PostOne ajax -> page reload. The new shipment's tracking number is
+    //     on the "Delete shipment" button as data-shipment-id. Nothing is saved into
+    //     Shipment Tracking and #tracking_number stays EMPTY.
+    //  2. PostOne's AST integration copies that number into #tracking_number only when
+    //     "Add Tracking Info" is clicked. Quick Save (Auto Courier Provider) does that
+    //     click, detects the courier and saves.
+    //  3. AST reloads the page after the save; the number is then listed in
+    //     #tracking-items.
+    // So this script clicks Quick Save itself — exactly ONCE per order. The click is
+    // recorded in localStorage before it happens, so neither the post-save reload nor
+    // a Quick Save clicked by hand can lead to a second save.
     function trackingWidget() { return document.getElementById('woocommerce-advanced-shipment-tracking'); }
 
     // Text of the box minus the entry form and controls = the saved tracking list.
@@ -326,63 +335,64 @@
         return c.textContent || '';
     }
 
+    function expectedNumber() {
+        const del = document.querySelector(DELETE_BTN);
+        return del ? normNum(del.getAttribute('data-shipment-id')) : '';
+    }
+
     function runAutoTracking(postId, entry) {
         const alerts = [];
-        let saveClickedAt = 0, numSeenAt = 0, quickSeenAt = 0, finished = false;
+        let quickSeenAt = 0, finished = false;
+
+        const markSaving = function () {
+            if (entry.saveClickedAt) return;
+            entry.saveClickedAt = Date.now();
+            setPending(postId, entry);
+        };
 
         // A blocking alert() in a background tab would freeze the run until someone looks
-        // at it. Capture instead; one raised after Quick Save means it refused to save.
+        // at it. Capture instead; one raised after the save click means it refused to save.
         window.alert = function (msg) {
             alerts.push(String(msg));
             console.warn('[shipment auto] alert:', msg);
-            if (saveClickedAt) stop(false, 'tracking not saved: ' + msg);
+            if (entry.saveClickedAt) stop(false, 'tracking not saved: ' + msg);
         };
+
+        // The operator clicked Quick Save / Save by hand: that is the one save. Our own
+        // .click() calls are untrusted events and do not land here.
+        const onManual = function (e) {
+            if (e.isTrusted && e.target.closest &&
+                e.target.closest('#quick-save-tracking, #woocommerce-advanced-shipment-tracking .button-save-form')) {
+                markSaving();
+            }
+        };
+        document.addEventListener('click', onManual, true);
 
         function stop(ok, why) {
             if (finished) return;
             finished = true;
             clearInterval(timer);
+            document.removeEventListener('click', onManual, true);
             if (ok) autoDone(postId, why); else autoFail(postId, why, alerts);
         }
 
-        const timer = setInterval(function () {
-            const input = document.getElementById('tracking_number');
-            const num = input ? input.value.trim() : '';
-            const verdict = trackingSaved(entry.baseline, trackingListText(), num);
-            if (verdict) { stop(true, verdict); return; }
-
-            const now = Date.now();
-            if (num && !saveClickedAt) {
-                const quick = document.getElementById('quick-save-tracking');
-                const provider = document.getElementById('tracking_provider');
-                const w = trackingWidget();
-                const save = w && w.querySelector('.button-save-form');
-                if (!numSeenAt) numSeenAt = now;
-                if (quick) {
-                    // One extra tick after the button appears: the other script attaches its
-                    // click handler right after inserting it.
-                    if (!quickSeenAt) { quickSeenAt = now; return; }
-                    saveClickedAt = now;
-                    quick.click();
-                } else if (provider && provider.value && save) {
-                    saveClickedAt = now;
-                    save.click();
-                } else if (now - numSeenAt > QUICK_WAIT_MS) {
-                    // The tracking often lands before the Auto Courier Provider script has
-                    // added its button. Only give up after a generous wait.
-                    stop(false, 'tracking ' + num + ' is filled in but the "Quick Save" button ' +
-                                'never appeared (is the Auto Courier Provider script on?).');
-                }
-                return;
-            }
-            if (saveClickedAt && now - saveClickedAt > SAVE_CONFIRM_MS) {
-                stop(false, 'tracking ' + num + ' was submitted but never appeared in the ' +
-                            'Shipment Tracking list.');
-            } else if (!saveClickedAt && now - entry.ts > AUTO_TIMEOUT_MS) {
-                stop(false, 'no tracking number appeared within ' + (AUTO_TIMEOUT_MS / 1000) +
-                            ' s, so the shipment was probably not created.');
-            }
-        }, 1000);
+        const tick = function () {
+            // Re-read the shared flag: another tab of the same order may have saved.
+            const cur = readPending()[postId];
+            if (cur && cur.saveClickedAt) entry.saveClickedAt = cur.saveClickedAt;
+            const quick = document.getElementById('quick-save-tracking');
+            if (quick && !quickSeenAt) quickSeenAt = Date.now();
+            const r = autoStep({
+                now: Date.now(), ts: entry.ts, expected: expectedNumber(),
+                listText: trackingListText(), baseline: entry.baseline,
+                saveClickedAt: entry.saveClickedAt || 0,
+                quickPresent: !!quick, quickSeenAt: quickSeenAt
+            });
+            if (r.action === 'done') stop(true, r.number);
+            else if (r.action === 'fail') stop(false, r.why);
+            else if (r.action === 'click') { markSaving(); quick.click(); }
+        };
+        const timer = setInterval(tick, 1000);
     }
 
     function autoDone(postId, number) {
@@ -474,6 +484,53 @@
         return fresh.length ? fresh[0] : '';
     }
 
+    // "3uw1d-0000 0001" -> "3UW1D00000001"
+    function normNum(s) { return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+
+    // Is this exact number listed? Whole-token match, so a prefix never counts.
+    function isListed(listText, num) {
+        const n = normNum(num);
+        if (!n) return false;
+        return String(listText || '').toUpperCase().split(/[^A-Z0-9]+/).indexOf(n) !== -1;
+    }
+
+    /**
+     * One auto-mode decision, from the page state.
+     * @param {object} s  {now, ts, expected, listText, baseline, saveClickedAt,
+     *                     quickPresent, quickSeenAt}
+     *   expected       data-shipment-id of the new PostOne shipment ('' = none yet)
+     *   saveClickedAt  persisted: a save was already clicked (by us or by hand)
+     * @returns {{action:'done',number:string}|{action:'click'}|{action:'wait'}|{action:'fail',why:string}}
+     */
+    function autoStep(s) {
+        if (s.expected) {
+            if (isListed(s.listText, s.expected)) return { action: 'done', number: s.expected };
+        } else {
+            // No PostOne button to read: fall back to "a new number got listed".
+            const fresh = trackingSaved(s.baseline, s.listText, '');
+            if (fresh) return { action: 'done', number: fresh };
+        }
+        if (s.saveClickedAt) {
+            // Never a second click. Only wait for the listing (AST reloads after a save).
+            return s.now - s.saveClickedAt > SAVE_CONFIRM_MS
+                ? { action: 'fail', why: 'tracking ' + s.expected + ' was submitted but never appeared ' +
+                                         'in the Shipment Tracking list.' }
+                : { action: 'wait' };
+        }
+        if (s.now - s.ts > AUTO_TIMEOUT_MS) {
+            return { action: 'fail', why: !s.expected
+                ? 'no PostOne shipment appeared within ' + (AUTO_TIMEOUT_MS / 1000) +
+                  ' s, so it was probably not created.'
+                : 'shipment ' + s.expected + ' exists but the "Quick Save" button never appeared ' +
+                  '(is the Auto Courier Provider script on?). Save the tracking by hand.' };
+        }
+        if (!s.expected || !s.quickPresent) return { action: 'wait' };
+        // One settle tick after the button appears: the other script attaches its click
+        // handler right after inserting it.
+        if (!s.quickSeenAt || s.now - s.quickSeenAt < 1000) return { action: 'wait' };
+        return { action: 'click' };
+    }
+
     // ─── UTILITIES ───────────────────────────────────────────────────────────
     // The queue is {ts, ids}. Anything older than QUEUE_TTL_MS is dropped, so a tab that
     // was never opened (popup blocked, browser closed) cannot silently fire days later.
@@ -504,7 +561,10 @@
             const all = JSON.parse(localStorage.getItem(PENDING_KEY)) || {};
             const live = {};
             Object.keys(all).forEach(function (id) {
-                if (all[id] && Date.now() - all[id].ts < AUTO_TIMEOUT_MS + SAVE_CONFIRM_MS) live[id] = all[id];
+                if (!all[id]) return;
+                // A save clicked late in the window still gets its full confirm time.
+                const ref = Math.max(all[id].ts || 0, all[id].saveClickedAt || 0);
+                if (Date.now() - ref < AUTO_TIMEOUT_MS + SAVE_CONFIRM_MS) live[id] = all[id];
             });
             return live;
         } catch (e) {
@@ -581,7 +641,8 @@
 
     // Node (test harness) has no DOM — expose the pure part and stop here.
     if (typeof document === 'undefined') {
-        module.exports = { matchOrders, parseOrderNumber, cleanText, needsUnitValue, longTokens, trackingSaved };
+        module.exports = { matchOrders, parseOrderNumber, cleanText, needsUnitValue, longTokens, trackingSaved,
+                           autoStep, isListed, normNum };
         return;
     }
 

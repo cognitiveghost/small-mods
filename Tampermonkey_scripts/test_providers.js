@@ -93,3 +93,24 @@ assert.strictEqual(optionFor(fakeSelect, ''), null);
 
 const extra = 6;
 console.log(`courier detection: ${cases.length + extra}/${cases.length + extra} ok`);
+
+/* ── REGRESSION (v1.7): live lidagreen.com DOM, 2026-11-30 ────────────────────
+ * #tracking_provider arrives from the server with poste-italiane already
+ * <option selected> (AST default). v1.6 treated ANY value as "picked by hand",
+ * so detection was skipped and every number typed in was filed under the
+ * default courier. Only a value that differs from the server default is the
+ * operator's choice.
+ */
+const { chooseProvider, isListed } = require('./auto-courier-provider.user.js');
+assert.strictEqual(chooseProvider('poste-italiane', 'poste-italiane', 'evri'), 'evri');
+assert.strictEqual(chooseProvider('', 'poste-italiane', 'evri'), 'evri');           // PostOne integration blanks it
+assert.strictEqual(chooseProvider('dhl-parcel', 'poste-italiane', 'evri'), 'dhl-parcel'); // operator wins
+assert.strictEqual(chooseProvider('poste-italiane', 'poste-italiane', ''), '');      // unknown: ask, don't guess
+assert.strictEqual(chooseProvider('', '', 'poste-italiane'), 'poste-italiane');
+// Never save a number that is already listed (the duplicate save of 30/11).
+const LIST = 'Poste Italiane - 4UW1D00000002 Shipped on 30/11/2026 Delete';
+assert.strictEqual(isListed(LIST, '4UW1D00000002'), true);
+assert.strictEqual(isListed(LIST, ' 4uw1d00000002 '), true);
+assert.strictEqual(isListed(LIST, '4UW1D0000000'), false);
+assert.strictEqual(isListed('', '4UW1D00000002'), false);
+console.log('provider choice + duplicate guard: 9/9 ok');

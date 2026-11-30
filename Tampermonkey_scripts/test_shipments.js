@@ -123,3 +123,51 @@ assert.strictEqual(trackingSaved(old, 'Evri - H00TCA1111111111', 'H00TCA11111111
 assert.strictEqual(trackingSaved(old, 'Evri - H00TCA1111111111 Evri - H00TCA2222222222', ''), 'H00TCA2222222222');
 assert.strictEqual(trackingSaved(undefined, '', ''), '');
 console.log('auto tracking check: 10/10 ok');
+
+/* ── REGRESSION (v2.0): live lidagreen.com run, 2026-11-30 ─────────────────────
+ * Observed on the real order page (orders 45322, 45328…):
+ *  - PostOne does NOT save the tracking server-side and does NOT pre-fill
+ *    #tracking_number. Its AST integration copies data-shipment-id from the
+ *    "Delete shipment" button into #tracking_number only when "Add Tracking Info"
+ *    is clicked. v1.9 waited for a number nothing would ever fill -> timeout.
+ *  - When the operator clicked Quick Save by hand meanwhile, v1.9 saw the number
+ *    appear and clicked Quick Save AGAIN before AST's post-save reload: six orders
+ *    got the same tracking twice and two "Completed order" e-mails.
+ *  - AST reloads the page after a save, so the "already clicked" flag must survive
+ *    the reload (it is persisted in the pending entry).
+ */
+const { autoStep, isListed, normNum } = require('./WooCommerce Order Shipment Creator-1.0.user.js');
+// #tracking-items text, verbatim shape from order 45328 (number changed).
+const ONE = ' Shipment Tracking Move up Move down Show or hide panel Poste Italiane - 3UW1D00000001 Shipped on 30/11/2026 Delete ';
+const EMPTY = ' Shipment Tracking Move up Move down Show or hide panel ';
+const EXP = '3UW1D00000001';
+assert.strictEqual(normNum(' 3uw1d-00000001 '), EXP);
+assert.strictEqual(isListed(ONE, EXP), true);
+assert.strictEqual(isListed(ONE, '3uw1d00000001'), true);
+assert.strictEqual(isListed(EMPTY, EXP), false);
+assert.strictEqual(isListed(ONE, '3UW1D0000000'), false, 'a prefix of a listed number is not a match');
+assert.strictEqual(isListed(ONE, ''), false);
+
+const base = { now: 10000, ts: 0, expected: '', listText: EMPTY, baseline: [], saveClickedAt: 0, quickSeenAt: 0, quickPresent: true };
+const step = (o) => autoStep(Object.assign({}, base, o));
+// Before the shipment exists: wait, then time out.
+assert.deepStrictEqual(step({}), { action: 'wait' });
+assert.strictEqual(step({ now: 121000 }).action, 'fail');
+// Shipment exists, not listed, Quick Save present: click it (after one settle tick).
+assert.deepStrictEqual(step({ expected: EXP, quickSeenAt: 0 }), { action: 'wait' });
+assert.deepStrictEqual(step({ expected: EXP, quickSeenAt: 8500 }), { action: 'click' });
+// THE DUPLICATE: once a save was clicked (by us or by hand, before or after the
+// reload) the script must never click again — only wait for the listing.
+assert.deepStrictEqual(step({ expected: EXP, quickSeenAt: 1, saveClickedAt: 9000 }), { action: 'wait' });
+assert.strictEqual(step({ expected: EXP, quickSeenAt: 1, saveClickedAt: 9000, now: 40000 }).action, 'fail');
+// Listed = done, whoever saved it.
+assert.deepStrictEqual(step({ expected: EXP, listText: ONE, saveClickedAt: 9000 }), { action: 'done', number: EXP });
+assert.deepStrictEqual(step({ expected: EXP, listText: ONE }), { action: 'done', number: EXP });
+// Already listed before we got here (e.g. saved by hand): never click.
+assert.strictEqual(step({ expected: EXP, listText: ONE, quickSeenAt: 1 }).action, 'done');
+// An OLD tracking on the order does not count as the new shipment's.
+assert.strictEqual(step({ expected: EXP, listText: EMPTY + ' Evri - H00TCA1111111111 ', quickSeenAt: 1 }).action, 'click');
+// Quick Save never appears.
+assert.deepStrictEqual(step({ expected: EXP, quickPresent: false }), { action: 'wait' });
+assert.strictEqual(step({ expected: EXP, quickPresent: false, now: 121000 }).action, 'fail');
+console.log('auto mode v2 (live regression): 19/19 ok');
