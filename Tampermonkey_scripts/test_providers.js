@@ -31,6 +31,8 @@ const cases = [
     ['UB366385485AT',            'post-at'],
     ['1042063004050644511008',   'post-at'],
     ['7000' + '1'.repeat(9),     'fan-courier'],      // 13 chars
+    ['00828' + '1'.repeat(17),   'ctt-express'],      // CTT Express (ES), 22 digits
+    ['00828' + '1'.repeat(16),   ''],                 // 21 digits, wrong length
     ['  3uw123456789  ',         'poste-italiane'],   // trimmed + upper-cased
     ['LY12345678DE',             ''],                 // 8 digits, not 9
     ['1042' + '1'.repeat(17),    ''],                 // 21 chars, wrong length
@@ -72,6 +74,7 @@ const REAL_OPTIONS = [
     'gls-au', 'correos-express', 'correos-spain', 'dpd-romania', 'posta-romana',
     'gls-romania', 'cargus', 'sameday', 'dhl-parcel', 'fedex', 'ups', 'usps',
     'hermes-de', 'colissimo', 'an-post', 'fastway-ireland',   // verified 2026-10-29
+    'ctt-express',                                              // verified 2026-11-30
 ];
 const fakeSelect = { options: REAL_OPTIONS.map((v) => ({ value: v })) };
 

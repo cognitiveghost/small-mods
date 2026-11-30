@@ -39,6 +39,7 @@
         [/^323.{20}$/,            'correos-express'],      // Correos Express (ES), 23 chars
         [/^P[KQ][A-Z0-9]{21}$/,   'correos-spain'],        // Correos (ES), 23 chars
         [/^7000.{9}$/,            'fan-courier'],          // FAN Courier (RO), 13 chars
+        [/^00828\d{17}$/,         'ctt-express'],          // CTT Express (ES), 22 digits (order 45337, 2026-11-30)
     ];
 
     function detectProvider(tracking) {
