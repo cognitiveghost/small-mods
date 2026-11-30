@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         WooCommerce Order Shipment Creator
 // @namespace    http://tampermonkey.net/
-// @version      1.7
-// @description  Opens orders from a list and auto-clicks Create Shipment on each order page; cleans ' / \ and fills the non-EU unit value first
+// @version      1.8
+// @description  Opens orders from a list and auto-clicks Create Shipment on each order page; cleans ' / \ and fills the non-EU unit value first. Auto mode also saves the tracking and closes the tab.
 // @match        https://lidagreen.com/wp-admin/edit.php*
 // @match        https://lidagreen.com/wp-admin/post.php*
 // @match        https://lidagreen.com/wp-admin/admin.php*
@@ -22,6 +22,10 @@
 
     const QUEUE_KEY = 'wc_shipment_queue';
     const QUEUE_TTL_MS = 10 * 60 * 1000;   // a queue older than this is abandoned, not replayed
+    const MODE_KEY = 'wc_shipment_mode';   // 'standard' | 'auto'
+    const PENDING_KEY = 'wc_shipment_track_pending';   // {postId: {ts, baseline}} — survives the reload after Create
+    const AUTO_TIMEOUT_MS = 120 * 1000;    // no tracking by then = shipment not created
+    const SAVE_CONFIRM_MS = 25 * 1000;     // Quick Save clicked, tracking not listed by then = failed
 
     // ─── ORDERS LIST PAGE ────────────────────────────────────────────────────
     function isOrdersListPage() {
@@ -39,14 +43,38 @@
         });
     }
 
+    function getMode() {
+        try { return localStorage.getItem(MODE_KEY) === 'auto' ? 'auto' : 'standard'; } catch (e) { return 'standard'; }
+    }
+
     function addProcessButton() {
+        const box = document.createElement('div');
+        box.style.cssText = 'position:fixed;top:70px;right:20px;z-index:99999;display:flex;' +
+            'flex-direction:column;align-items:stretch;gap:6px;background:#fff;padding:8px;' +
+            'border-radius:8px;box-shadow:0 2px 8px rgba(0,0,0,0.25);font:13px system-ui,sans-serif';
+
+        const select = document.createElement('select');
+        select.id = 'wc-shipment-mode';
+        select.title = 'Standard: create shipments, tabs stay open.\n' +
+                       'Auto: create shipments, save tracking, close each tab that succeeded.';
+        [['standard', 'Standard (tabs stay open)'],
+         ['auto', 'Auto: save tracking + close tab']].forEach(function (o) {
+            const opt = document.createElement('option');
+            opt.value = o[0]; opt.textContent = o[1];
+            select.appendChild(opt);
+        });
+        select.value = getMode();
+
         const button = document.createElement('button');
-        button.textContent = 'Process Orders';
+        const label = function () {
+            button.textContent = select.value === 'auto' ? 'Process + Save Tracking' : 'Process Orders';
+        };
+        label();
+        select.addEventListener('change', function () {
+            try { localStorage.setItem(MODE_KEY, select.value); } catch (e) { /* not fatal */ }
+            label();
+        });
         button.style.cssText = `
-            position: fixed;
-            top: 70px;
-            right: 20px;
-            z-index: 99999;
             padding: 12px 20px;
             background: #28a745;
             color: white;
@@ -55,12 +83,13 @@
             cursor: pointer;
             font-weight: bold;
             font-size: 13px;
-            box-shadow: 0 2px 8px rgba(0,0,0,0.25);
         `;
         button.addEventListener('mouseover', function () { button.style.background = '#218838'; });
         button.addEventListener('mouseout', function () { button.style.background = '#28a745'; });
-        button.addEventListener('click', onProcessClick);
-        document.body.appendChild(button);
+        button.addEventListener('click', function () { onProcessClick(select.value === 'auto'); });
+        box.appendChild(select);
+        box.appendChild(button);
+        document.body.appendChild(box);
     }
 
     // ─── MATCHING (pure — see test_shipments.js) ─────────────────────────────
@@ -143,7 +172,7 @@
         }).filter(Boolean);
     }
 
-    function onProcessClick() {
+    function onProcessClick(auto) {
         const input = prompt(
             'Enter order numbers to process (one per line):\n\n' +
             'Accepts the order number (#UK10861) or the post id (14157),\n' +
@@ -195,8 +224,12 @@
         if (found.length > 10 &&
             !confirm('This will open ' + found.length + ' tabs at once. Continue?')) return;
 
-        const existingQueue = safeParseQueue();
-        saveQueue(Array.from(new Set(existingQueue.concat(found.map(function (f) { return f.id; })))));
+        const newIds = found.map(function (f) { return f.id; });
+        const q = readQueue();
+        // Re-queuing an order in the other mode replaces its old mode.
+        const autoIds = q.auto.filter(function (id) { return newIds.indexOf(id) === -1; })
+                              .concat(auto ? newIds : []);
+        saveQueue(Array.from(new Set(q.ids.concat(newIds))), autoIds);
 
         // Opened synchronously: window.open must stay inside the click gesture or the
         // popup blocker drops every tab after the first.
@@ -211,6 +244,8 @@
                   'stopped the rest.\nAllow pop-ups for this site, then run it again.';
         } else {
             msg = 'Opening ' + opened + ' order(s) for shipment creation.';
+            if (auto) msg += '\nAuto mode: tabs close themselves once tracking is saved;\n' +
+                             'tabs marked with a warning sign need your attention.';
         }
         msg += problems();
         if (notFound.length) {
@@ -234,18 +269,34 @@
         const postId = params.get('post') || params.get('id');
         if (!postId) return;
 
-        const queue = safeParseQueue();
-        if (!queue.includes(postId)) return;
+        // Second load after Create reloaded the page: just keep waiting for the tracking.
+        const pending = readPending()[postId];
+        if (pending) { runAutoTracking(postId, pending); return; }
+
+        const queue = readQueue();
+        if (!queue.ids.includes(postId)) return;
+        const auto = queue.auto.includes(postId);
 
         // Consume the entry immediately. If the click then fails we say so out loud rather
         // than leaving the order armed to fire on the next manual visit.
-        saveQueue(safeParseQueue().filter(function (id) { return id !== postId; }));
+        const without = function (id) { return id !== postId; };
+        saveQueue(queue.ids.filter(without), queue.auto.filter(without));
 
         waitForElement(
             CREATE_BTN,
             function (btn) {
                 if (btn) {
+                    let entry = null;
+                    if (auto) {
+                        // Snapshot what the tracking box lists BEFORE creating, so an old
+                        // tracking number is never mistaken for the new one.
+                        entry = { ts: Date.now(), baseline: longTokens(trackingListText()) };
+                        setPending(postId, entry);
+                    }
                     btn.click();
+                    if (auto) runAutoTracking(postId, entry);
+                } else if (auto) {
+                    autoFail(postId, 'the "Create Shipment" button never appeared.');
                 } else {
                     toast('Order ' + postId + ': the "Create Shipment" button never appeared.\n' +
                           'Create this shipment manually.', false);
@@ -253,6 +304,98 @@
             },
             10000
         );
+    }
+
+    // ─── AUTO MODE: save tracking, close the tab ─────────────────────────────
+    // The tracking number reaches the Shipment Tracking box (Advanced Shipment
+    // Tracking) via PostOne's AST integration: either pre-filled into #tracking_number
+    // (then the Auto Courier Provider script's "Quick Save" picks the courier and
+    // saves), or saved server-side (then it is simply listed after the reload).
+    // Success = a NEW tracking number is listed in the box, outside the form.
+    // Anything else leaves the tab open, marked with a warning sign.
+    function trackingWidget() { return document.getElementById('woocommerce-advanced-shipment-tracking'); }
+
+    // Text of the box minus the entry form and controls = the saved tracking list.
+    function trackingListText() {
+        const w = trackingWidget();
+        if (!w) return '';
+        const c = w.cloneNode(true);
+        c.querySelectorAll('#advanced-shipment-tracking-form, form, input, select, textarea, button, script, style')
+         .forEach(function (n) { n.remove(); });
+        return c.textContent || '';
+    }
+
+    function runAutoTracking(postId, entry) {
+        const alerts = [];
+        let saveClickedAt = 0, finished = false;
+
+        // A blocking alert() in a background tab would freeze the run until someone looks
+        // at it. Capture instead; one raised after Quick Save means it refused to save.
+        window.alert = function (msg) {
+            alerts.push(String(msg));
+            console.warn('[shipment auto] alert:', msg);
+            if (saveClickedAt) stop(false, 'tracking not saved: ' + msg);
+        };
+
+        function stop(ok, why) {
+            if (finished) return;
+            finished = true;
+            clearInterval(timer);
+            if (ok) autoDone(postId, why); else autoFail(postId, why, alerts);
+        }
+
+        const timer = setInterval(function () {
+            const input = document.getElementById('tracking_number');
+            const num = input ? input.value.trim() : '';
+            const verdict = trackingSaved(entry.baseline, trackingListText(), num);
+            if (verdict) { stop(true, verdict); return; }
+
+            const now = Date.now();
+            if (num && !saveClickedAt) {
+                const quick = document.getElementById('quick-save-tracking');
+                const provider = document.getElementById('tracking_provider');
+                const w = trackingWidget();
+                const save = w && w.querySelector('.button-save-form');
+                saveClickedAt = now;
+                if (quick) {
+                    quick.click();
+                } else if (provider && provider.value && save) {
+                    save.click();
+                } else {
+                    stop(false, 'tracking ' + num + ' is filled in but the "Quick Save" button is ' +
+                                'missing (is the Auto Courier Provider script on?).');
+                }
+                return;
+            }
+            if (saveClickedAt && now - saveClickedAt > SAVE_CONFIRM_MS) {
+                stop(false, 'tracking ' + num + ' was submitted but never appeared in the ' +
+                            'Shipment Tracking list.');
+            } else if (!saveClickedAt && now - entry.ts > AUTO_TIMEOUT_MS) {
+                stop(false, 'no tracking number appeared within ' + (AUTO_TIMEOUT_MS / 1000) +
+                            ' s, so the shipment was probably not created.');
+            }
+        }, 1000);
+    }
+
+    function autoDone(postId, number) {
+        clearPending(postId);
+        document.title = '\u2713 ' + document.title;
+        toast('Order ' + postId + ': tracking ' + number + ' saved. Closing this tab.', true);
+        setTimeout(function () {
+            window.close();
+            // Only tabs opened by script may close themselves; say so if this one wasn't.
+            setTimeout(function () {
+                toast('Done. This tab was not opened by the script, so close it yourself.', true);
+            }, 800);
+        }, 1500);
+    }
+
+    function autoFail(postId, why, alerts) {
+        clearPending(postId);
+        document.title = '\u26A0 ' + document.title;
+        const other = (alerts || []).filter(function (m) { return why.indexOf(m) === -1; });
+        const extra = other.length ? '\n\nMessages from the page:\n' + other.join('\n') : '';
+        banner('Order ' + postId + ': needs attention, ' + why + extra);
     }
 
     // ─── PRE-FLIGHT FIX (pure — see test_shipments.js) ───────────────────────
@@ -300,26 +443,91 @@
         if (changed.length) toast('Fixed before creating the shipment:\n' + changed.join('\n'), true);
     }
 
+    // ─── TRACKING CHECK (pure — see test_shipments.js) ───────────────────────
+    // Tracking numbers are long runs of letters/digits (CC123456789BE, H00TCA…).
+    function longTokens(text) {
+        const m = String(text || '').toUpperCase().match(/[A-Z0-9]{10,}/g) || [];
+        return Array.from(new Set(m));
+    }
+
+    /**
+     * Is a newly saved tracking number listed?
+     * @param {string[]} baseline  tokens listed before Create was clicked
+     * @param {string}   listText  current saved-list text (form excluded)
+     * @param {string}   num       value of #tracking_number, if any
+     * @returns {string} the saved tracking number, or '' if none yet
+     */
+    function trackingSaved(baseline, listText, num) {
+        const fresh = longTokens(listText).filter(function (t) { return (baseline || []).indexOf(t) === -1; });
+        if (num) {
+            const n = String(num).toUpperCase().replace(/[^A-Z0-9]/g, '');
+            return fresh.indexOf(n) !== -1 ? num : '';
+        }
+        return fresh.length ? fresh[0] : '';
+    }
+
     // ─── UTILITIES ───────────────────────────────────────────────────────────
     // The queue is {ts, ids}. Anything older than QUEUE_TTL_MS is dropped, so a tab that
     // was never opened (popup blocked, browser closed) cannot silently fire days later.
-    function safeParseQueue() {
+    // `auto` lists the ids queued in auto mode.
+    function readQueue() {
+        const empty = { ids: [], auto: [] };
         try {
             const parsed = JSON.parse(localStorage.getItem(QUEUE_KEY));
-            if (!parsed || !Array.isArray(parsed.ids)) return [];
+            if (!parsed || !Array.isArray(parsed.ids)) return empty;
             if (Date.now() - (parsed.ts || 0) > QUEUE_TTL_MS) {
                 localStorage.removeItem(QUEUE_KEY);
-                return [];
+                return empty;
             }
-            return parsed.ids;
+            return { ids: parsed.ids, auto: Array.isArray(parsed.auto) ? parsed.auto : [] };
         } catch (e) {
-            return [];
+            return empty;
         }
     }
 
-    function saveQueue(ids) {
+    function saveQueue(ids, auto) {
         if (!ids.length) { localStorage.removeItem(QUEUE_KEY); return; }
-        localStorage.setItem(QUEUE_KEY, JSON.stringify({ ts: Date.now(), ids: ids }));
+        localStorage.setItem(QUEUE_KEY, JSON.stringify({ ts: Date.now(), ids: ids, auto: auto || [] }));
+    }
+
+    // Pending auto-tracking runs, kept across the reload Create may trigger.
+    function readPending() {
+        try {
+            const all = JSON.parse(localStorage.getItem(PENDING_KEY)) || {};
+            const live = {};
+            Object.keys(all).forEach(function (id) {
+                if (all[id] && Date.now() - all[id].ts < AUTO_TIMEOUT_MS + SAVE_CONFIRM_MS) live[id] = all[id];
+            });
+            return live;
+        } catch (e) {
+            return {};
+        }
+    }
+
+    function writePending(all) {
+        try {
+            if (Object.keys(all).length) localStorage.setItem(PENDING_KEY, JSON.stringify(all));
+            else localStorage.removeItem(PENDING_KEY);
+        } catch (e) { /* not fatal */ }
+    }
+
+    function setPending(id, entry) { const all = readPending(); all[id] = entry; writePending(all); }
+    function clearPending(id) { const all = readPending(); delete all[id]; writePending(all); }
+
+    // Persistent red bar for a tab left open on purpose.
+    function banner(message) {
+        const el = document.createElement('div');
+        el.textContent = message;
+        el.style.cssText = 'position:fixed;top:40px;left:50%;transform:translateX(-50%);z-index:999999;' +
+            'padding:14px 40px 14px 18px;border-radius:6px;color:#fff;background:#c5221f;' +
+            'font:600 14px system-ui,sans-serif;max-width:640px;white-space:pre-wrap;' +
+            'box-shadow:0 4px 12px rgba(0,0,0,.35)';
+        const x = document.createElement('span');
+        x.textContent = '\u00D7';
+        x.style.cssText = 'position:absolute;top:8px;right:14px;cursor:pointer;font-size:20px';
+        x.addEventListener('click', function () { el.remove(); });
+        el.appendChild(x);
+        document.body.appendChild(el);
     }
 
     function toast(message, ok) {
@@ -365,7 +573,7 @@
 
     // Node (test harness) has no DOM — expose the pure part and stop here.
     if (typeof document === 'undefined') {
-        module.exports = { matchOrders, parseOrderNumber, cleanText, needsUnitValue };
+        module.exports = { matchOrders, parseOrderNumber, cleanText, needsUnitValue, longTokens, trackingSaved };
         return;
     }
 

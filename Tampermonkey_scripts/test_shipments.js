@@ -105,3 +105,21 @@ assert.strictEqual(needsUnitValue('CH', '15'), false);   // operator value wins
 assert.strictEqual(needsUnitValue('IT', ''), false);
 assert.strictEqual(needsUnitValue('', ''), false);
 console.log('pre-flight fix: 12/12 ok');
+
+// Auto mode: a tab closes only when a NEW tracking number is listed.
+const { longTokens, trackingSaved } = require('./WooCommerce Order Shipment Creator-1.0.user.js');
+const before = longTokens('Shipment Tracking  Add Tracking Info');
+assert.deepStrictEqual(before, []);
+const listed = 'Belgium Post - CC123456789BE  Shipped on 30/11/2026';
+assert.strictEqual(trackingSaved(before, listed, 'CC123456789BE'), 'CC123456789BE');
+assert.strictEqual(trackingSaved(before, listed, 'cc 123456789 be'), 'cc 123456789 be');  // normalised
+assert.strictEqual(trackingSaved(before, listed, ''), 'CC123456789BE');        // saved server-side, form empty
+assert.strictEqual(trackingSaved(before, 'Add Tracking Info', 'CC123456789BE'), '');   // not listed yet
+assert.strictEqual(trackingSaved(before, listed, 'H00TCA0000000001'), '');     // a different number is listed
+// An OLD tracking already on the order must never count as the new one.
+const old = longTokens('Evri - H00TCA1111111111');
+assert.strictEqual(trackingSaved(old, 'Evri - H00TCA1111111111', ''), '');
+assert.strictEqual(trackingSaved(old, 'Evri - H00TCA1111111111', 'H00TCA1111111111'), '');
+assert.strictEqual(trackingSaved(old, 'Evri - H00TCA1111111111 Evri - H00TCA2222222222', ''), 'H00TCA2222222222');
+assert.strictEqual(trackingSaved(undefined, '', ''), '');
+console.log('auto tracking check: 10/10 ok');
