@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+node_modules/
+.DS_Store
+Thumbs.db
+# labels and order exports hold customer data
+*.pdf
+*.csv
+*.xlsx
